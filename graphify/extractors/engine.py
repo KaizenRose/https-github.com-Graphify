@@ -1,19 +1,15 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
-import hashlib
 import importlib
 from graphify.extractors.base import _LANGUAGE_BUILTIN_GLOBALS, _file_stem, _make_id, _read_text
+from graphify.extractors import csharp_extract as _csharp_extract
 from graphify.ids import normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.resolution import _resolve_js_import_target
 from graphify.security import sanitize_metadata
 from pathlib import Path
 
-
-def _csharp_namespace_id(dotted_name: str) -> str:
-    digest = hashlib.sha1(dotted_name.encode("utf-8")).hexdigest()[:16]
-    return f"csharp_namespace:{digest}"
 
 REFERENCE_CONTEXTS = frozenset({
     "field", "parameter_type", "return_type", "generic_arg", "attribute", "value", "type",
@@ -113,140 +109,6 @@ def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tupl
         for c in node.children:
             if c.is_named:
                 _python_collect_type_refs(c, source, generic, out)
-
-def _csharp_pre_scan_interfaces(root_node, source: bytes) -> set[str]:
-    """Return names declared as `interface` in this C# compilation unit."""
-    out: set[str] = set()
-    stack = [root_node]
-    while stack:
-        n = stack.pop()
-        if n.type == "interface_declaration":
-            name_node = n.child_by_field_name("name")
-            if name_node is not None:
-                text = _read_text(name_node, source)
-                if text:
-                    out.add(text)
-        stack.extend(n.children)
-    return out
-
-def _csharp_classify_base(name: str, interface_names: set[str]) -> str:
-    """`implements` if the base name is an interface (declared or by I-prefix convention), else `inherits`."""
-    if name in interface_names:
-        return "implements"
-    if len(name) >= 2 and name[0] == "I" and name[1].isupper():
-        return "implements"
-    return "inherits"
-
-_CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS = frozenset({
-    "class_declaration",
-    "interface_declaration",
-    "record_declaration",
-    "struct_declaration",
-    "method_declaration",
-})
-
-def _csharp_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
-    """Return C# type-parameter names visible from ``node``."""
-    names: set[str] = set()
-    scope = node
-    while scope is not None:
-        if scope.type in _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS:
-            for child in scope.children:
-                if child.type != "type_parameter_list":
-                    continue
-                for param in child.children:
-                    if param.type == "type_parameter":
-                        name_node = next(
-                            (sub for sub in param.children if sub.type == "identifier"),
-                            None,
-                        )
-                        if name_node is not None:
-                            name = _read_text(name_node, source)
-                            if name:
-                                names.add(name)
-                    elif param.type == "identifier":
-                        name = _read_text(param, source)
-                        if name:
-                            names.add(name)
-        scope = scope.parent
-    return frozenset(names)
-
-def _csharp_collect_type_refs(
-    node,
-    source: bytes,
-    generic: bool,
-    out: list[tuple[str, str, bool, str]],
-    skip: frozenset[str] | None = None,
-) -> None:
-    """Walk a C# type expression; append (name, role, qualified, qualifier) tuples."""
-    if node is None:
-        return
-    if skip is None:
-        skip = _csharp_type_parameters_in_scope(node, source)
-    t = node.type
-    if t == "predefined_type":
-        return
-    if t == "identifier":
-        name = _read_text(node, source)
-        if name and name not in skip:
-            out.append((name, "generic_arg" if generic else "type", False, ""))
-        return
-    if t == "qualified_name":
-        prefix, _, text = _read_text(node, source).rpartition(".")
-        text = text.split("<", 1)[0]
-        if text and text not in skip:
-            out.append((text, "generic_arg" if generic else "type", True, prefix))
-        return
-    if t == "generic_name":
-        name_child = node.child_by_field_name("name")
-        if name_child is None:
-            for sub in node.children:
-                if sub.type == "identifier":
-                    name_child = sub
-                    break
-        if name_child is not None:
-            qualified = name_child.type == "qualified_name"
-            prefix, _, name = _read_text(name_child, source).rpartition(".")
-            if name and name not in skip:
-                out.append((name, "generic_arg" if generic else "type", qualified, prefix if qualified else ""))
-        for sub in node.children:
-            if sub.type == "type_argument_list":
-                for arg in sub.children:
-                    if arg.is_named:
-                        _csharp_collect_type_refs(arg, source, True, out, skip)
-        return
-    if t in ("nullable_type", "array_type", "pointer_type", "ref_type"):
-        for c in node.children:
-            if c.is_named:
-                _csharp_collect_type_refs(c, source, generic, out, skip)
-        return
-    if node.is_named:
-        for c in node.children:
-            if c.is_named:
-                _csharp_collect_type_refs(c, source, generic, out, skip)
-
-def _csharp_attribute_names(method_node, source: bytes) -> list[tuple[str, bool, str]]:
-    """Collect attribute names from a C# method/declaration's attribute_list children."""
-    names: list[tuple[str, bool, str]] = []
-    skip = _csharp_type_parameters_in_scope(method_node, source)
-    for child in method_node.children:
-        if child.type != "attribute_list":
-            continue
-        for attr in child.children:
-            if attr.type != "attribute":
-                continue
-            name_node = attr.child_by_field_name("name")
-            if name_node is None:
-                for sub in attr.children:
-                    if sub.type in ("identifier", "qualified_name"):
-                        name_node = sub
-                        break
-            if name_node is not None:
-                qualified = name_node.type == "qualified_name"
-                prefix, _, text = _read_text(name_node, source).rpartition(".")
-                if text and text not in skip:
-                    names.append((text, qualified, prefix if qualified else ""))
-    return names
 
 _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS = frozenset({
     "class_declaration",
@@ -1406,75 +1268,6 @@ def _swift_local_var_types(body_node, source: bytes, table: dict[str, str]) -> N
         for c in n.children:
             stack.append(c)
 
-def _csharp_member_type_table(root, source: bytes) -> dict[str, str]:
-    """Collect ``name -> TypeName`` for C# receiver typing (#1609): class fields,
-    properties, method parameters, and local variable declarations.
-
-    File-scoped, first-binding-wins (like the C++ table): a field declared once at
-    class scope is visible to every method's `field.Method()`, and a param/local
-    shadowing the same name is a conservative approximation graphify already accepts
-    for receiver typing. Only a resolvable, non-`var` type name is recorded; `var`
-    without a `new T()` initializer, and predefined/lower-cased primitives, are
-    skipped (precision over recall — an untypable receiver is left for the resolver
-    to drop rather than guess). `var v = new T()` is typed from the object-creation.
-    """
-    table: dict[str, str] = {}
-
-    def _typed(type_node) -> str | None:
-        info = _read_csharp_type_name(type_node, source)
-        if not info:
-            return None
-        name = info[0]
-        # A genuine C# class name is Pascal-cased; skip predefined primitives
-        # (int/bool/string) which never own a resolvable method definition here.
-        return name if name and name[:1].isupper() else None
-
-    def _decl_names(var_decl):
-        for c in var_decl.children:
-            if c.type == "variable_declarator":
-                nm = c.child_by_field_name("name") or next(
-                    (g for g in c.children if g.type == "identifier"), None)
-                if nm is not None:
-                    yield _read_text(nm, source), c
-
-    def _new_type(declarator) -> str | None:
-        # `var v = new Server()` — recover the type from the object_creation_expression.
-        for g in declarator.children:
-            if g.type == "object_creation_expression":
-                return _typed(g.child_by_field_name("type"))
-        return None
-
-    stack = [root]
-    while stack:
-        n = stack.pop()
-        t = n.type
-        if t in ("field_declaration", "local_declaration_statement"):
-            vd = next((c for c in n.children if c.type == "variable_declaration"), None)
-            if vd is not None:
-                type_node = vd.child_by_field_name("type")
-                declared = _typed(type_node)
-                for name, decl in _decl_names(vd):
-                    resolved = declared or _new_type(decl)
-                    if name and resolved and name not in table:
-                        table[name] = resolved
-        elif t == "property_declaration":
-            nm = n.child_by_field_name("name")
-            resolved = _typed(n.child_by_field_name("type"))
-            if nm is not None and resolved:
-                pname = _read_text(nm, source)
-                if pname not in table:
-                    table[pname] = resolved
-        elif t == "parameter":
-            nm = n.child_by_field_name("name")
-            resolved = _typed(n.child_by_field_name("type"))
-            if nm is not None and resolved:
-                pname = _read_text(nm, source)
-                if pname not in table:
-                    table[pname] = resolved
-        for c in n.children:
-            stack.append(c)
-    return table
-
 def _ts_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
     """Add TS/JS receiver bindings to ``table`` (name -> TypeName), for member-call
     resolution beyond the constructor-injected `this.field` case (#1630):
@@ -1854,58 +1647,6 @@ def _ts_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
         return True
     return False
 
-def _csharp_namespace_name(node, source: bytes) -> str:
-    name_node = node.child_by_field_name("name")
-    if name_node is not None:
-        return _read_text(name_node, source).strip()
-    for child in node.children:
-        if child.type in ("identifier", "qualified_name"):
-            return _read_text(child, source).strip()
-    return ""
-
-def _csharp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
-                       nodes: list, edges: list, seen_ids: set, function_bodies: list,
-                       parent_class_nid: str | None, add_node_fn, add_edge_fn,
-                       walk_fn, namespace_stack: list[str], scope_stack: list[str]) -> bool:
-    """Handle namespace declarations for C#. Returns True if handled."""
-    if node.type == "namespace_declaration":
-        ns_name = _csharp_namespace_name(node, source)
-        pushed = False
-        if ns_name:
-            namespace_stack.append(ns_name)
-            scope_stack.append(f"s{node.start_byte}")
-            pushed = True
-            ns_label = ".".join(namespace_stack)
-            ns_nid = _csharp_namespace_id(ns_label)
-            line = node.start_point[0] + 1
-            add_node_fn(ns_nid, ns_label, line, node_type="namespace", metadata={"kind": "csharp_namespace"})
-            add_edge_fn(file_nid, ns_nid, "contains", line)
-        body = node.child_by_field_name("body")
-        if body:
-            try:
-                for child in body.children:
-                    walk_fn(child, parent_class_nid)
-            finally:
-                if pushed:
-                    namespace_stack.pop()
-                    scope_stack.pop()
-        elif pushed:
-            namespace_stack.pop()
-            scope_stack.pop()
-        return True
-    if node.type == "file_scoped_namespace_declaration":
-        ns_name = _csharp_namespace_name(node, source)
-        if ns_name:
-            namespace_stack.append(ns_name)
-            scope_stack.append(f"s{node.start_byte}")
-            ns_label = ".".join(namespace_stack)
-            ns_nid = _csharp_namespace_id(ns_label)
-            line = node.start_point[0] + 1
-            add_node_fn(ns_nid, ns_label, line, node_type="namespace", metadata={"kind": "csharp_namespace"})
-            add_edge_fn(file_nid, ns_nid, "contains", line)
-        return True
-    return False
-
 def _swift_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                       nodes: list, edges: list, seen_ids: set, function_bodies: list,
                       parent_class_nid: str | None, add_node_fn, add_edge_fn,
@@ -1991,30 +1732,6 @@ def _kotlin_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: 
         return True
     return False
 
-
-def _read_csharp_type_name(node, source: bytes) -> tuple[str, bool, str] | None:
-    """Resolve a C# type name, whether it was qualified, and its qualifier prefix."""
-    if node is None:
-        return None
-    if node.type in ("identifier", "predefined_type"):
-        return (_read_text(node, source), False, "")
-    if node.type == "qualified_name":
-        prefix, _, tail = _read_text(node, source).rpartition(".")
-        tail = tail.split("<", 1)[0]
-        return (tail, True, prefix)
-    if node.type == "generic_name":
-        name_node = node.child_by_field_name("name")
-        if name_node is not None:
-            qualified = name_node.type == "qualified_name"
-            prefix, _, tail = _read_text(name_node, source).rpartition(".")
-            return (tail, qualified, prefix if qualified else "")
-    for child in node.children:
-        if not child.is_named:
-            continue
-        result = _read_csharp_type_name(child, source)
-        if result:
-            return result
-    return None
 
 def _ruby_new_class_name(node, source: bytes) -> str | None:
     """Return ``ClassName`` if ``node`` is a ``ClassName.new(...)`` call, else None.
@@ -2238,7 +1955,7 @@ def _extract_generic(
 
     csharp_interface_names: set[str] = set()
     if config.ts_module == "tree_sitter_c_sharp":
-        csharp_interface_names = _csharp_pre_scan_interfaces(root, source)
+        csharp_interface_names = _csharp_extract._csharp_pre_scan_interfaces(root, source)
 
     swift_protocol_names: set[str] = set()
     swift_class_names: set[str] = set()
@@ -2367,11 +2084,15 @@ def _extract_generic(
             class_nid = _make_id(stem, ".".join(namespace_stack), class_name)
             line = node.start_point[0] + 1
             metadata = None
-            if config.ts_module == "tree_sitter_c_sharp" and parent_class_nid:
-                metadata = {"is_nested_type": True}
+            if config.ts_module == "tree_sitter_c_sharp":
+                metadata = _csharp_extract.csharp_class_member_metadata(
+                    node, source, parent_class_nid
+                )
             add_node(class_nid, class_name, line, metadata=metadata)
             callable_def_nids.add(class_nid)  # a class is callable (constructor)
             add_edge(file_nid, class_nid, "contains", line)
+            if config.ts_module == "tree_sitter_c_sharp" and parent_class_nid:
+                add_edge(parent_class_nid, class_nid, "contains", line, context="nested_type")
 
             # TS/JS decorators on the class and its members (@Component, @Injectable,
             # @Input, @Inject, @Entity, …). Decorators live only in class subtrees.
@@ -2599,58 +2320,39 @@ def _extract_generic(
 
             # C#-specific: inheritance / interface implementation via base_list
             if config.ts_module == "tree_sitter_c_sharp":
-                csharp_type_params = _csharp_type_parameters_in_scope(node, source)
-                for child in node.children:
-                    if child.type != "base_list":
-                        continue
-                    for sub in child.children:
-                        if sub.type not in ("identifier", "generic_name", "qualified_name"):
-                            continue
-                        base_info = _read_csharp_type_name(sub, source)
-                        if base_info is None:
-                            continue
-                        base, qualified, qualifier = base_info
-                        if not base or base in csharp_type_params:
-                            continue
-                        base_nid = _make_id(stem, ".".join(namespace_stack), base)
+                csharp_type_params = _csharp_extract._csharp_type_parameters_in_scope(node, source)
+                for base, qualified, qualifier, relation, generic_refs in (
+                    _csharp_extract.csharp_base_list_facts(
+                        node, source, csharp_interface_names, csharp_type_params
+                    )
+                ):
+                    base_nid = _make_id(stem, ".".join(namespace_stack), base)
+                    if base_nid not in seen_ids:
+                        base_nid = _make_id(base)
                         if base_nid not in seen_ids:
-                            base_nid = _make_id(base)
-                            if base_nid not in seen_ids:
-                                nodes.append({
-                                    "id": base_nid,
-                                    "label": base,
-                                    "file_type": "code",
-                                    "source_file": "",
-                                    "source_location": "",
-                                })
-                                seen_ids.add(base_nid)
-                        relation = _csharp_classify_base(base, csharp_interface_names)
-                        metadata = {"ref_token": base}
-                        if qualified:
+                            nodes.append({
+                                "id": base_nid,
+                                "label": base,
+                                "file_type": "code",
+                                "source_file": "",
+                                "source_location": "",
+                            })
+                            seen_ids.add(base_nid)
+                    metadata = {"ref_token": base}
+                    if qualified:
+                        metadata["qualified"] = True
+                    if qualifier:
+                        metadata["ref_qualifier"] = qualifier
+                    add_edge(class_nid, base_nid, relation, line, metadata=metadata)
+                    for ref_name, ref_qualified, ref_qualifier in generic_refs:
+                        target = ensure_named_node(ref_name, line)
+                        metadata = {"ref_token": ref_name}
+                        if ref_qualified:
                             metadata["qualified"] = True
-                        if qualifier:
-                            metadata["ref_qualifier"] = qualifier
-                        add_edge(class_nid, base_nid, relation, line, metadata=metadata)
-                        if sub.type == "generic_name":
-                            for tal in sub.children:
-                                if tal.type != "type_argument_list":
-                                    continue
-                                for arg in tal.children:
-                                    if not arg.is_named:
-                                        continue
-                                    refs: list[tuple[str, str, bool, str]] = []
-                                    _csharp_collect_type_refs(
-                                        arg, source, True, refs, csharp_type_params
-                                    )
-                                    for ref_name, _role, ref_qualified, ref_qualifier in refs:
-                                        target = ensure_named_node(ref_name, line)
-                                        metadata = {"ref_token": ref_name}
-                                        if ref_qualified:
-                                            metadata["qualified"] = True
-                                        if ref_qualifier:
-                                            metadata["ref_qualifier"] = ref_qualifier
-                                        add_edge(class_nid, target, "references", line,
-                                                 context="generic_arg", metadata=metadata)
+                        if ref_qualifier:
+                            metadata["ref_qualifier"] = ref_qualifier
+                        add_edge(class_nid, target, "references", line,
+                                 context="generic_arg", metadata=metadata)
 
             # Java-specific: extends (superclass) / implements (interfaces) / interface-extends
             if config.ts_module in ("tree_sitter_java", "tree_sitter_groovy"):
@@ -2910,29 +2612,17 @@ def _extract_generic(
         if (config.ts_module == "tree_sitter_c_sharp"
                 and t == "field_declaration"
                 and parent_class_nid):
-            type_node = node.child_by_field_name("type")
-            if type_node is None:
-                for child in node.children:
-                    if child.type == "variable_declaration":
-                        type_node = child.child_by_field_name("type")
-                        if type_node is not None:
-                            break
-            type_info = _read_csharp_type_name(type_node, source)
-            if type_info:
-                type_name, qualified, qualifier = type_info
-                csharp_type_params = _csharp_type_parameters_in_scope(
-                    type_node if type_node is not None else node, source
-                )
-                if not type_name or type_name in csharp_type_params:
-                    return
-                line = node.start_point[0] + 1
+            line = node.start_point[0] + 1
+            for type_name, context, qualified, qualifier in (
+                _csharp_extract.csharp_field_type_ref_facts(node, source)
+            ):
                 metadata = {"ref_token": type_name}
                 if qualified:
                     metadata["qualified"] = True
                 if qualifier:
                     metadata["ref_qualifier"] = qualifier
                 add_edge(parent_class_nid, ensure_named_node(type_name, line),
-                         "references", line, context="field", metadata=metadata)
+                         "references", line, context=context, metadata=metadata)
             return
 
         if (config.ts_module == "tree_sitter_c_sharp"
@@ -2946,22 +2636,19 @@ def _extract_generic(
             # field. Use _csharp_collect_type_refs (like the Java/PHP/Kotlin
             # siblings) so `List<Widget>` yields both the List field ref and the
             # Widget generic_arg ref.
-            type_node = node.child_by_field_name("type")
-            if type_node is not None:
-                line = node.start_point[0] + 1
-                refs: list[tuple[str, str, bool, str]] = []
-                _csharp_collect_type_refs(type_node, source, False, refs)
-                for ref_name, role, qualified, qualifier in refs:
-                    ctx = "generic_arg" if role == "generic_arg" else "field"
-                    target_nid = ensure_named_node(ref_name, line)
-                    if target_nid != parent_class_nid:
-                        metadata = {"ref_token": ref_name}
-                        if qualified:
-                            metadata["qualified"] = True
-                        if qualifier:
-                            metadata["ref_qualifier"] = qualifier
-                        add_edge(parent_class_nid, target_nid, "references",
-                                 line, context=ctx, metadata=metadata)
+            line = node.start_point[0] + 1
+            for ref_name, context, qualified, qualifier in (
+                _csharp_extract.csharp_property_type_ref_facts(node, source)
+            ):
+                target_nid = ensure_named_node(ref_name, line)
+                if target_nid != parent_class_nid:
+                    metadata = {"ref_token": ref_name}
+                    if qualified:
+                        metadata["qualified"] = True
+                    if qualifier:
+                        metadata["ref_qualifier"] = qualifier
+                    add_edge(parent_class_nid, target_nid, "references",
+                             line, context=context, metadata=metadata)
             return
 
         if (config.ts_module == "tree_sitter_java"
@@ -3147,13 +2834,23 @@ def _extract_generic(
                 return
 
             line = node.start_point[0] + 1
+            func_metadata = None
+            if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
+                func_metadata = {
+                    "csharp_return_type": _csharp_extract._csharp_declared_bare_type(
+                        node.child_by_field_name("returns"),
+                        node,
+                        source,
+                    )
+                }
+
             if parent_class_nid:
                 func_nid = _make_id(parent_class_nid, func_name)
-                add_node(func_nid, f".{func_name}()", line)
+                add_node(func_nid, f".{func_name}()", line, metadata=func_metadata)
                 add_edge(parent_class_nid, func_nid, "method", line)
             else:
                 func_nid = _make_id(stem, func_name)
-                add_node(func_nid, f"{func_name}()", line)
+                add_node(func_nid, f"{func_name}()", line, metadata=func_metadata)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
             if config.ts_module == "tree_sitter_python":
@@ -3183,55 +2880,18 @@ def _extract_generic(
                             )
 
             if config.ts_module == "tree_sitter_c_sharp":
-                csharp_type_params = _csharp_type_parameters_in_scope(node, source)
-                params_node = node.child_by_field_name("parameters")
-                if params_node is not None:
-                    for p in params_node.children:
-                        if p.type != "parameter":
-                            continue
-                        type_node = p.child_by_field_name("type")
-                        refs: list[tuple[str, str, bool, str]] = []
-                        _csharp_collect_type_refs(
-                            type_node, source, False, refs, csharp_type_params
-                        )
-                        for ref_name, role, qualified, qualifier in refs:
-                            ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
-                            target_nid = ensure_named_node(ref_name, line)
-                            if target_nid != func_nid:
-                                metadata = {"ref_token": ref_name}
-                                if qualified:
-                                    metadata["qualified"] = True
-                                if qualifier:
-                                    metadata["ref_qualifier"] = qualifier
-                                add_edge(func_nid, target_nid, "references", line,
-                                         context=ctx, metadata=metadata)
-                return_node = node.child_by_field_name("returns")
-                if return_node is not None:
-                    refs: list[tuple[str, str, bool, str]] = []
-                    _csharp_collect_type_refs(
-                        return_node, source, False, refs, csharp_type_params
-                    )
-                    for ref_name, role, qualified, qualifier in refs:
-                        ctx = "generic_arg" if role == "generic_arg" else "return_type"
-                        target_nid = ensure_named_node(ref_name, line)
-                        if target_nid != func_nid:
-                            metadata = {"ref_token": ref_name}
-                            if qualified:
-                                metadata["qualified"] = True
-                            if qualifier:
-                                metadata["ref_qualifier"] = qualifier
-                            add_edge(func_nid, target_nid, "references", line,
-                                     context=ctx, metadata=metadata)
-                for attr_name, qualified, qualifier in _csharp_attribute_names(node, source):
-                    target_nid = ensure_named_node(attr_name, line)
+                for ref_name, context, qualified, qualifier in (
+                    _csharp_extract.csharp_method_reference_facts(node, source)
+                ):
+                    target_nid = ensure_named_node(ref_name, line)
                     if target_nid != func_nid:
-                        metadata = {"ref_token": attr_name}
+                        metadata = {"ref_token": ref_name}
                         if qualified:
                             metadata["qualified"] = True
                         if qualifier:
                             metadata["ref_qualifier"] = qualifier
                         add_edge(func_nid, target_nid, "references", line,
-                                 context="attribute", metadata=metadata)
+                                 context=context, metadata=metadata)
 
             if config.ts_module == "tree_sitter_java":
                 params_node = node.child_by_field_name("parameters")
@@ -3520,10 +3180,12 @@ def _extract_generic(
                 return
 
         if config.ts_module == "tree_sitter_c_sharp":
-            if _csharp_extra_walk(node, source, file_nid, stem, str_path,
-                                   nodes, edges, seen_ids, function_bodies,
-                                   parent_class_nid, add_node, add_edge, walk,
-                                   namespace_stack, scope_stack):
+            if _csharp_extract._csharp_extra_walk(
+                node, source, file_nid, stem, str_path,
+                nodes, edges, seen_ids, function_bodies,
+                parent_class_nid, add_node, add_edge, walk,
+                namespace_stack, scope_stack,
+            ):
                 return
 
         if config.ts_module == "tree_sitter_swift":
@@ -3837,45 +3499,9 @@ def _extract_generic(
                                     callee_name = _read_text(child, source)
                                     break
             elif config.ts_module == "tree_sitter_c_sharp" and node.type == "invocation_expression":
-                # C#: the invoked function is the `function` field. A member call
-                # `recv.Method(...)` is a member_access_expression (receiver in its
-                # `expression` field, method in `name`). Capture a simple-identifier
-                # or `this` receiver + set is_member_call so the receiver-typed
-                # resolver (_resolve_csharp_member_calls) can bind it to the
-                # receiver's declared type. Without this the bare method name matched
-                # any same-named method in the corpus, silently mis-resolving
-                # `_server.Save()` to an unrelated `Cache.Save()` (#1609).
-                fn_node = node.child_by_field_name("function")
-                if fn_node is not None and fn_node.type == "member_access_expression":
-                    mname = fn_node.child_by_field_name("name")
-                    recv = fn_node.child_by_field_name("expression")
-                    if mname is not None:
-                        callee_name = _read_text(mname, source)
-                        is_member_call = True
-                        if recv is not None and recv.type == "identifier":
-                            member_receiver = _read_text(recv, source)
-                        elif recv is not None and recv.type == "this_expression":
-                            member_receiver = "this"
-                elif fn_node is not None and fn_node.type == "identifier":
-                    callee_name = _read_text(fn_node, source)
-                else:
-                    # Fallback: original name-field / first-named-child scan.
-                    name_node = node.child_by_field_name("name")
-                    if name_node:
-                        callee_name = _read_text(name_node, source)
-                    else:
-                        for child in node.children:
-                            if child.is_named:
-                                raw = _read_text(child, source)
-                                if "." in raw:
-                                    callee_name = raw.split(".")[-1]
-                                    is_member_call = True
-                                    parts = raw.split(".")
-                                    if len(parts) == 2 and parts[0]:
-                                        member_receiver = parts[0]
-                                else:
-                                    callee_name = raw
-                                break
+                callee_name, is_member_call, member_receiver = (
+                    _csharp_extract.csharp_invocation_callee(node, source)
+                )
             elif config.ts_module == "tree_sitter_php":
                 # PHP: distinguish call expression subtypes
                 if node.type == "function_call_expression":
@@ -4015,20 +3641,20 @@ def _extract_generic(
                 # receiver's declared type and mis-binds to an unrelated same-named
                 # method (#1609). The receiver may be lowercase (`_server.Save()`),
                 # so this is broader than the capitalized/this-field Python rule.
+                # Java uses the same defer-first shape so receiver types can be
+                # resolved by the cross-file Java pass instead of by bare label.
                 _csharp_defer = (
                     config.ts_module == "tree_sitter_c_sharp"
-                    and is_member_call and member_receiver
+                    and is_member_call
+                    and member_receiver is not None
                 )
-                _java_defer = (
-                    config.ts_module == "tree_sitter_java" and is_member_call
-                )
-                if _java_defer or (
+                _java_defer = config.ts_module == "tree_sitter_java" and is_member_call
+                if _csharp_defer or _java_defer or (
                     is_member_call
                     and member_receiver
                     and (
                         member_receiver[:1].isupper()
                         or is_this_field_call
-                        or _csharp_defer
                     )
                 ):
                     tgt_nid = None
@@ -4076,6 +3702,8 @@ def _extract_generic(
                     # type table (#1609).
                     if config.ts_module == "tree_sitter_c_sharp":
                         rc_entry["lang"] = "csharp"
+                        rc_entry["scope_chain"] = _csharp_extract._csharp_scope_chain(node)
+                        rc_entry["call_byte"] = node.start_byte
                     if config.ts_module == "tree_sitter_java":
                         rc_entry["lang"] = "java"
                         receiver_type = (java_types or {}).get(member_receiver or "")
@@ -4444,13 +4072,8 @@ def _extract_generic(
             result["ts_type_table"] = {"path": str_path, "table": type_table}
         elif config.ts_module == "tree_sitter_cpp":
             result["cpp_type_table"] = {"path": str_path, "table": type_table}
-    # C#: a file-wide receiver type table (field/property/param/local -> Type) for
-    # _resolve_csharp_member_calls (#1609). Built from the whole tree, not just
-    # function bodies, so class-level fields/properties are in scope for every method.
     if config.ts_module == "tree_sitter_c_sharp":
-        cs_table = _csharp_member_type_table(root, source)
-        if cs_table:
-            result["csharp_type_table"] = {"path": str_path, "table": cs_table}
+        result.update(_csharp_extract.csharp_file_facts(root, source, str_path))
     return result
 
 def _ts_decorator_name(deco_node, source: bytes) -> str | None:
